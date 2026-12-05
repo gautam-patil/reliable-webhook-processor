@@ -5,6 +5,6 @@ export default defineConfig({
   schema: './src/db/schema.ts',
   out: './drizzle',
   dbCredentials: {
-    url: process.env.DATABASE_URL ?? 'postgres://postgres:postgres@localhost:5432/webhooks',
+    url: process.env.DATABASE_URL ?? 'postgres://postgres:postgres@localhost:5433/webhooks',
   },
 });
