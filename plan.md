@@ -46,9 +46,9 @@ needs a dedicated connection and is left out of the first version.
 | Monorepo | npm workspaces (`apps/api`, `apps/worker`, `apps/web`, `packages/shared`) | Zero extra tooling. Nx/Turbo add nothing for 3 apps. |
 | Backend | NestJS (current stable) | Fixed by brief. |
 | DB access | **Drizzle ORM** + `postgres` (postgres.js) driver | Type-safe schema in TS, SQL-first (we need raw `FOR UPDATE SKIP LOCKED`, `ON CONFLICT`, advisory control), migrations generated as plain SQL we can read and review. Prisma hides the SQL and fights explicit locking. TypeORM is heavier and its typing is weaker. |
-| Migrations | drizzle-kit generated SQL, applied by a `migrate` step on API startup | Reviewable SQL; one command startup. |
+| Migrations | drizzle-kit generated SQL, applied by a one-shot `migrate` compose service | Reviewable SQL; one command startup; one place where schema changes happen. |
 | Validation | `zod` (shared package) + a Nest `ZodValidationPipe` | One schema shared by API, worker and frontend. Avoids class-validator decorator duplication. |
-| Logging | `pino` via `nestjs-pino` | Structured JSON, fast, includes worker id in every line. |
+| Logging | NestJS built-in `Logger` | Sufficient for this scope; worker id goes in the logger context. A structured logger is a later concern. |
 | Config | `zod`-validated env | Fail fast on bad config (e.g. non-numeric `MAX_ATTEMPTS`). |
 | Tests | **Vitest** | Fast, TS-native, same tool for unit + integration. Integration tests run against the compose Postgres via `DATABASE_URL`, truncating tables between tests, because the properties under test are DB-level locking semantics; mocking them would prove nothing. |
 | Frontend | Next.js (current stable, App Router), server components fetching the API, plain CSS | Minimal UI; the page is an operations view, not a product. |
@@ -66,9 +66,10 @@ needs a dedicated connection and is left out of the first version.
 | `payload` | jsonb | the full original body (first one wins) |
 | `status` | enum `pending \| processing \| succeeded \| failed \| dead` | `failed` = retryable failure waiting for backoff; `dead` = permanently failed. |
 | `attempt_count` | int default 0 | total attempts ever made (never resets) |
-| `retry_budget_attempts` | int | attempts allowed in the *current* budget window; on manual retry set to `attempt_count + MAX_ATTEMPTS` (stretch 8: fresh budget, attempt numbers keep increasing) |
-| `next_attempt_at` | timestamptz | when the event becomes eligible; used for backoff |
-| `locked_by` | text null | worker id holding the lease |
+| `retry_budget_attempts` | int, default `MAX_ATTEMPTS` | attempts allowed in the *current* budget window; on manual retry set to `attempt_count + MAX_ATTEMPTS` (stretch 8: fresh budget, attempt numbers keep increasing) |
+| `next_attempt_at` | timestamptz not null default now() | when the event becomes eligible; used for backoff |
+| `locked_by` | text null | worker id holding the lease, for display and logs |
+| `lease_token` | uuid null | new value per claim; heartbeat and completion must match it. Workers run several slots under one worker id, so the id alone cannot identify a claim. |
 | `lease_expires_at` | timestamptz null | crash recovery: reclaimable when past |
 | `last_error` | text null | |
 | `received_at`, `updated_at` | timestamptz | |
@@ -93,12 +94,13 @@ processing can never produce two rows for one event.
 | `attempt_number` | int, UNIQUE with `event_id` |
 | `worker_id` | text |
 | `started_at`, `finished_at` | timestamptz |
-| `result` | enum `succeeded \| failed \| crashed(inferred)` |
+| `result` | enum `succeeded \| failed \| released \| crashed`, null while in flight |
 | `error` | text null |
 
-An attempt row is inserted when the lease is claimed and updated when it finishes. If a worker
-crashes, the row stays with `finished_at NULL`; the reclaiming worker marks it `crashed` when it
-takes over. That gives truthful history, not reconstructed history.
+An attempt row is inserted when the lease is claimed and updated when it finishes. On graceful
+shutdown the worker finishes its own rows as `released`. If a worker is killed, the row stays with
+`finished_at NULL`; the reclaiming worker marks it `crashed` when it takes over. A worker that
+loses its lease while running records `failed` with error `lease lost`.
 
 ---
 
@@ -113,7 +115,7 @@ POST /webhooks
 Worker loop (each worker runs WORKER_CONCURRENCY of these, default 5):
   Claim immediately again after a successful claim; sleep POLL_INTERVAL_MS only when nothing was found.
   1. CLAIM  (one short transaction)
-       UPDATE webhook_events SET status='processing', locked_by=$me,
+       UPDATE webhook_events SET status='processing', locked_by=$me, lease_token=gen_random_uuid(),
               lease_expires_at = now()+LEASE, attempt_count = attempt_count+1
        WHERE event_id = (
          SELECT event_id FROM webhook_events
@@ -125,14 +127,17 @@ Worker loop (each worker runs WORKER_CONCURRENCY of these, default 5):
        INSERT INTO processing_attempts (...started...)
        -- if previous attempt row has finished_at NULL, mark it 'crashed'
   2. EXECUTE  the simulate behaviour (outside any transaction; may be slow)
-       - heartbeat: extend lease_expires_at every LEASE/3 while running, only if locked_by still = $me
-  3. COMPLETE (one transaction, guarded by lease ownership)
+       - heartbeat: UPDATE lease_expires_at = now()+LEASE WHERE event_id=$id AND lease_token=$token
+         every LEASE/3. If it updates 0 rows the lease is gone: set a flag, skip COMPLETE,
+         record the attempt as failed with error 'lease lost'.
+  3. COMPLETE (one transaction)
+       UPDATE webhook_events SET status='succeeded', locked_by=NULL, lease_token=NULL ...
+         WHERE event_id=$id AND lease_token=$token;
+       -- 0 rows → ROLLBACK; someone else owns the event now
        INSERT INTO processed_orders (order_id, event_id, processed_at)
          ON CONFLICT (event_id) DO NOTHING;
-       UPDATE webhook_events SET status='succeeded', locked_by=NULL ...
-         WHERE event_id=$id AND locked_by=$me;
        UPDATE processing_attempts SET finished_at, result='succeeded'
-     or on failure:
+     or on failure (same guard):
        if attempt_count >= retry_budget_attempts → status='dead'
        else status='failed', next_attempt_at = now() + backoff(attempt_count)
 
@@ -149,19 +154,22 @@ Why this is correct:
 - **Two workers never process the same event**: the claim is a single `UPDATE ... FOR UPDATE SKIP
   LOCKED`. Row-level lock means two workers cannot both transition the same row. Caveat (documented):
   after lease expiry a second worker *can* claim while the first is still running; see §6.
-- **Exactly one `processed_orders` row**: the UNIQUE constraint. Even if two workers somehow both
-  reach step 3 (lease expired mid-`slow:N`), the second insert is a no-op. Even if a worker crashes
-  *after* inserting the row but *before* marking succeeded, the reclaiming worker re-runs, its insert
-  hits `ON CONFLICT DO NOTHING`, and the event is marked succeeded. One row, always.
+- **Exactly one `processed_orders` row**: the insert and the status change are one transaction, so
+  a crash between them is impossible; either both land or neither does. The UNIQUE constraint with
+  `ON CONFLICT DO NOTHING` is the second line of defence: if the row somehow exists already (seeded,
+  restored, or a future code path), the reclaiming worker's insert is a no-op and the event is still
+  marked succeeded. One row, always.
 - **Crash recovery**: a dead worker never extends its lease, so `lease_expires_at` passes and the
   row is eligible again. No external reaper needed; the claim query itself is the reaper.
-- **Lease-ownership guard** (`WHERE locked_by=$me`): a zombie worker that comes back after its lease
-  was reclaimed cannot overwrite the new owner's state.
+- **Lease-token guard** (`WHERE lease_token=$token`): a zombie slot that comes back after its lease
+  was reclaimed cannot overwrite the new owner's state, even if the new owner is another slot in the
+  same worker process.
 
 ### Backoff
 `delay = min(BASE * 2^(attempt-1), MAX_DELAY) + jitter`. Defaults: base 2s, cap 60s, attempts 5.
 All via env: `MAX_ATTEMPTS`, `BACKOFF_BASE_MS`, `BACKOFF_MAX_MS`, `LEASE_MS`, `POLL_INTERVAL_MS`,
-`WORKER_CONCURRENCY`.
+`WORKER_CONCURRENCY`. `MAX_ATTEMPTS` is also read by the API for the
+default retry budget and for manual retry.
 
 ### Simulate contract
 | value | implementation |
@@ -171,8 +179,9 @@ All via env: `MAX_ATTEMPTS`, `BACKOFF_BASE_MS`, `BACKOFF_MAX_MS`, `LEASE_MS`, `P
 | `always_fail` | throw |
 | `slow:N` | `await sleep(N*1000)`, then succeed. Heartbeat extends the lease, so N > LEASE does **not** cause reclaim while the worker is alive. If the worker is killed, lease expires and another picks it up. |
 
-Malformed simulate values (e.g. `slow:abc`) are treated as `ok` and logged, so an awkward input can
-never wedge an event.
+Parser rules: `N` must be a non-negative integer, otherwise the value is malformed. Case and
+surrounding whitespace are ignored. Malformed or unknown values behave as `ok` and the attempt
+records a warning in `error`, so an awkward input can never wedge an event.
 
 ---
 
@@ -183,7 +192,7 @@ never wedge an event.
 | POST | `/webhooks` | ingest → 202 `{ eventId, accepted: true, duplicate: bool }` |
 | GET | `/events?status=&limit=&offset=` | list for ops page |
 | GET | `/events/:eventId` | detail + attempts |
-| POST | `/events/:eventId/retry` | manual retry (stretch 8): only if `dead`; sets `pending`, `retry_budget_attempts = attempt_count + MAX_ATTEMPTS` |
+| POST | `/events/:eventId/retry` | manual retry (stretch 8): one conditional `UPDATE ... WHERE status='dead'` that sets `pending`, clears lease fields, `retry_budget_attempts = attempt_count + MAX_ATTEMPTS`. 0 rows → 409. |
 | GET | `/health` | liveness |
 
 ---
@@ -197,6 +206,8 @@ never wedge an event.
 2. Polling-based claiming adds up to `POLL_INTERVAL_MS` latency before a new event is picked up.
 3. `webhook_events` is a hot table; at high throughput Postgres-as-queue needs partitioning/vacuum tuning.
 4. Attempt history "crashed" is inferred by the next claimer, not observed.
+7. A worker killed on the final attempt is reclaimed once more, so an `always_fail` event can show
+   `MAX_ATTEMPTS + 1` attempts if a crash lands exactly there.
 5. Payload-differs-on-duplicate is logged, not stored. Could add a `rejected_duplicates` table.
 6. No auth, no rate-limiting (out of scope by brief).
 
@@ -214,9 +225,9 @@ Required: ≥2 meaningful, ≥1 on concurrency/dup/retry/crash.
    `next_attempt_at` grew with backoff.
 4. **Permanent failure**: `always_fail`, assert exactly `MAX_ATTEMPTS` attempts, status `dead`,
    no further claims.
-5. **Crash after business write**: simulate a worker that inserts `processed_orders` then dies
-   (abort before completion step). Advance clock / expire lease. Second worker recovers; assert
-   one row, status `succeeded`.
+5. **Crash after business write**: seed the stale state directly: a `processed_orders` row exists,
+   the event is `processing` with `lease_expires_at` in the past. Run a worker; assert still one row
+   and status `succeeded`.
 6. **Manual retry budget**: dead event → retry → attempt numbers continue from where they stopped.
 7. Unit: simulate parser, backoff calculator.
 
@@ -251,7 +262,11 @@ Shell + TS scripts documented in README:
 ```
 
 Docker Compose: `worker-1` and `worker-2` as two explicit services (same image, different
-`WORKER_ID`) so `docker kill webhook-worker-1` is unambiguous for the crash demo.
+`WORKER_ID`, fixed `container_name`) so `docker kill` is unambiguous for the crash demo.
+`stop_grace_period` matches the worker's shutdown grace. A one-shot `migrate` service runs
+migrations; `api` and workers depend on it completing and on the database health check. The web
+app gets `API_URL` for server-side fetches (compose hostname) and `NEXT_PUBLIC_API_URL` for the
+browser.
 
 ---
 
@@ -267,10 +282,10 @@ storage and locking first, then ingestion, then the worker, then everything that
 | 3 | **Ingestion** | `POST /webhooks` with zod validation, `ON CONFLICT DO NOTHING`, 202 semantics |
 | 4 | **Worker claim loop** | lease-based claim with `FOR UPDATE SKIP LOCKED`, per-worker concurrency, heartbeat, graceful shutdown, attempt rows |
 | 5 | **Processor + simulate + retries** | simulate contract, backoff, dead-letter, `processed_orders` insert |
-| 6 | **Compose full stack** | api, worker-1, worker-2, web services; one-command startup verified from clean clone |
-| 7 | **Read API + manual retry** | `/events`, `/events/:id`, `/events/:id/retry` |
-| 8 | **Ops page** | Next.js page listing events, attempts, errors; retry button |
-| 9 | **Tests** | Vitest integration tests from §7 |
+| 6 | **Tests** | Vitest integration tests from §7, before any UI work so the core is proven first |
+| 7 | **Compose full stack** | api, worker-1, worker-2, web services; one-command startup verified from clean clone |
+| 8 | **Read API + manual retry** | `/events`, `/events/:id`, `/events/:id/retry` |
+| 9 | **Ops page** | Next.js page listing events, attempts, errors; retry button |
 | 10 | **Demo scripts** | §8 scripts, verified |
 | 11 | **README** | architecture, libraries, guarantees, limitations, decisions, next steps |
 
