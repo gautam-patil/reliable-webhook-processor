@@ -1,3 +1,24 @@
+name: webhook-processor
+
+x-app-env: &app-env
+  DATABASE_URL: postgres://postgres:postgres@db:5432/webhooks
+  MAX_ATTEMPTS: ${MAX_ATTEMPTS:-5}
+  BACKOFF_BASE_MS: ${BACKOFF_BASE_MS:-2000}
+  BACKOFF_MAX_MS: ${BACKOFF_MAX_MS:-60000}
+  LEASE_MS: ${LEASE_MS:-30000}
+  POLL_INTERVAL_MS: ${POLL_INTERVAL_MS:-1000}
+  WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-5}
+
+x-worker: &worker
+  build:
+    context: .
+    dockerfile: apps/worker/Dockerfile
+  restart: unless-stopped
+  stop_grace_period: 10s
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+
 services:
   db:
     image: postgres:17-alpine
@@ -24,6 +45,46 @@ services:
     depends_on:
       db:
         condition: service_healthy
+
+  api:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    environment:
+      <<: *app-env
+      PORT: 3000
+    ports:
+      - "${API_PORT:-3000}:3000"
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  worker-1:
+    <<: *worker
+    container_name: webhook-worker-1
+    environment:
+      <<: *app-env
+      WORKER_ID: worker-1
+
+  worker-2:
+    <<: *worker
+    container_name: webhook-worker-2
+    environment:
+      <<: *app-env
+      WORKER_ID: worker-2
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+    environment:
+      API_URL: http://api:3000
+      NEXT_PUBLIC_API_URL: http://localhost:${API_PORT:-3000}
+    ports:
+      - "${WEB_PORT:-3001}:3000"
+    depends_on:
+      - api
 
 volumes:
   pgdata:
