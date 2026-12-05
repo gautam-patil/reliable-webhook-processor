@@ -6,10 +6,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createDb } from '@webhook/shared';
 import { AppModule } from '../src/app.module';
 
-const DATABASE_URL = process.env.DATABASE_URL ?? 'postgres://postgres:postgres@localhost:5433/webhooks';
-process.env.DATABASE_URL = DATABASE_URL;
-
-const { db, client } = createDb(DATABASE_URL, 2);
+const { db, client } = createDb(process.env.DATABASE_URL!, 2);
 let app: INestApplication;
 
 const event = (overrides: Record<string, unknown> = {}) => ({

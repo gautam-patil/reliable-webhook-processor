@@ -115,7 +115,8 @@ export class WorkerService implements OnApplicationBootstrap, OnApplicationShutd
       this.logger.warn(`${label}: failed permanently after ${claim.attemptNumber} attempts: ${error}`);
       return;
     }
-    const delay = backoffMs(claim.attemptNumber, {
+    const attemptInBudget = claim.attemptNumber - (claim.retryBudget - this.config.maxAttempts);
+    const delay = backoffMs(attemptInBudget, {
       baseMs: this.config.backoffBaseMs,
       maxMs: this.config.backoffMaxMs,
       jitterMs: Math.floor(this.config.backoffBaseMs / 2),

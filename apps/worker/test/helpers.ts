@@ -5,8 +5,7 @@ import { createDb, Db, loadConfig } from '@webhook/shared';
 
 Logger.overrideLogger(false);
 
-export const TEST_DATABASE_URL =
-  process.env.DATABASE_URL ?? 'postgres://postgres:postgres@localhost:5433/webhooks';
+export const TEST_DATABASE_URL = process.env.DATABASE_URL!;
 
 export function testConfig(overrides: Record<string, string> = {}) {
   return loadConfig({
