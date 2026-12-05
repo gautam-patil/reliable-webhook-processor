@@ -11,6 +11,7 @@ const SHUTDOWN_GRACE_MS = 8000;
 @Injectable()
 export class WorkerService implements OnApplicationBootstrap, OnApplicationShutdown {
   readonly workerId = process.env.WORKER_ID ?? `${hostname()}-${process.pid}`;
+  heartbeatEnabled = true;
   private readonly logger = new Logger(this.workerId);
   private stopping = false;
   private readonly loops: Promise<void>[] = [];
@@ -67,6 +68,7 @@ export class WorkerService implements OnApplicationBootstrap, OnApplicationShutd
   private async run(claim: Claim) {
     let leaseLost = false;
     const heartbeat = setInterval(async () => {
+      if (!this.heartbeatEnabled) return;
       const ok = await this.queue.heartbeat(claim).catch(() => true);
       if (!ok) leaseLost = true;
     }, Math.max(1000, Math.floor(this.config.leaseMs / 3)));
