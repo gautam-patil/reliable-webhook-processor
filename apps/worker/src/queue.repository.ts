@@ -81,20 +81,25 @@ export class QueueRepository {
     return rows.count > 0;
   }
 
-  async succeed(claim: Claim): Promise<void> {
+  async succeed(claim: Claim, orderId: string, warning: string | null): Promise<void> {
     await this.db.transaction(async (tx) => {
       await this.transition(tx, claim, sql`
         status = 'succeeded', last_error = null,
         locked_by = null, lease_token = null, lease_expires_at = null
       `);
-      await this.closeAttempt(tx, claim, 'succeeded', null);
+      await tx.execute(sql`
+        insert into processed_orders (order_id, event_id)
+        values (${orderId}, ${claim.eventId})
+        on conflict (event_id) do nothing
+      `);
+      await this.closeAttempt(tx, claim, 'succeeded', warning);
     });
   }
 
   async fail(claim: Claim, error: string, nextAttemptAt: Date | null): Promise<void> {
     await this.db.transaction(async (tx) => {
       const next = nextAttemptAt
-        ? sql`status = 'failed', next_attempt_at = ${nextAttemptAt}`
+        ? sql`status = 'failed', next_attempt_at = ${nextAttemptAt.toISOString()}::timestamptz`
         : sql`status = 'dead'`;
       await this.transition(tx, claim, sql`
         ${next}, last_error = ${error},

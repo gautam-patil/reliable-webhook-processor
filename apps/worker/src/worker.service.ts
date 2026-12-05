@@ -3,7 +3,7 @@ import { hostname } from 'node:os';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { backoffMs, Config } from '@webhook/shared';
 import { CONFIG } from './db.module';
-import { Processor } from './processor';
+import { NonRetryableError, Processor, ProcessResult } from './processor';
 import { Claim, LeaseLostError, QueueRepository } from './queue.repository';
 
 const SHUTDOWN_GRACE_MS = 8000;
@@ -56,6 +56,8 @@ export class WorkerService implements OnApplicationBootstrap, OnApplicationShutd
       this.active.set(claim.eventId, claim);
       try {
         await this.run(claim);
+      } catch (err) {
+        this.logger.error(`${claim.eventId}: ${(err as Error).message}`);
       } finally {
         this.active.delete(claim.eventId);
       }
@@ -69,27 +71,32 @@ export class WorkerService implements OnApplicationBootstrap, OnApplicationShutd
       if (!ok) leaseLost = true;
     }, Math.max(1000, Math.floor(this.config.leaseMs / 3)));
 
-    let error: string | null = null;
+    const label = `${claim.eventId} attempt ${claim.attemptNumber} (${claim.payload.data.simulate ?? 'ok'})`;
+    let result: ProcessResult | null = null;
+    let error: Error | null = null;
     try {
-      await this.processor.process(claim);
+      result = await this.processor.process(claim);
     } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
+      error = err instanceof Error ? err : new Error(String(err));
     } finally {
       clearInterval(heartbeat);
     }
 
     if (leaseLost) {
-      this.logger.warn(`${claim.eventId} attempt ${claim.attemptNumber}: lease lost, result discarded`);
+      this.logger.warn(`${label}: lease lost, result discarded`);
       await this.queue.abandon(claim, 'lease lost');
       return;
     }
 
     try {
-      if (error === null) {
-        await this.queue.succeed(claim);
-        this.logger.log(`${claim.eventId} attempt ${claim.attemptNumber}: succeeded`);
+      if (result) {
+        await this.queue.succeed(claim, result.orderId, result.warning ?? null);
+        this.logger.log(`${label}: succeeded`);
+      } else if (error instanceof NonRetryableError) {
+        await this.queue.fail(claim, error.message, null);
+        this.logger.warn(`${label}: failed permanently: ${error.message}`);
       } else {
-        await this.recordFailure(claim, error);
+        await this.recordFailure(claim, label, error!.message);
       }
     } catch (err) {
       if (err instanceof LeaseLostError) {
@@ -100,10 +107,10 @@ export class WorkerService implements OnApplicationBootstrap, OnApplicationShutd
     }
   }
 
-  private async recordFailure(claim: Claim, error: string) {
+  private async recordFailure(claim: Claim, label: string, error: string) {
     if (claim.attemptNumber >= claim.retryBudget) {
       await this.queue.fail(claim, error, null);
-      this.logger.warn(`${claim.eventId} attempt ${claim.attemptNumber}: failed permanently: ${error}`);
+      this.logger.warn(`${label}: failed permanently after ${claim.attemptNumber} attempts: ${error}`);
       return;
     }
     const delay = backoffMs(claim.attemptNumber, {
@@ -112,6 +119,6 @@ export class WorkerService implements OnApplicationBootstrap, OnApplicationShutd
       jitterMs: Math.floor(this.config.backoffBaseMs / 2),
     });
     await this.queue.fail(claim, error, new Date(Date.now() + delay));
-    this.logger.warn(`${claim.eventId} attempt ${claim.attemptNumber}: failed, retry in ${delay}ms: ${error}`);
+    this.logger.warn(`${label}: failed, retry in ${delay}ms: ${error}`);
   }
 }
