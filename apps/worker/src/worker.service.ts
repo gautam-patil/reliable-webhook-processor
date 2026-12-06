@@ -86,7 +86,6 @@ export class WorkerService implements OnApplicationBootstrap, OnApplicationShutd
 
     if (leaseLost) {
       this.logger.warn(`${label}: lease lost, result discarded`);
-      await this.queue.abandon(claim, 'lease lost');
       return;
     }
 

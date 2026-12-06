@@ -120,10 +120,6 @@ export class QueueRepository {
     });
   }
 
-  async abandon(claim: Claim, error: string): Promise<void> {
-    await this.closeAttempt(this.db, claim, 'failed', error);
-  }
-
   private async transition(tx: Tx, claim: Claim, assignments: ReturnType<typeof sql>) {
     const rows = await tx.execute(sql`
       update webhook_events set ${assignments}, updated_at = now()
@@ -132,7 +128,7 @@ export class QueueRepository {
     if (rows.count === 0) throw new LeaseLostError(claim.eventId);
   }
 
-  private async closeAttempt(tx: Tx | Db, claim: Claim, result: AttemptResult, error: string | null) {
+  private async closeAttempt(tx: Tx, claim: Claim, result: AttemptResult, error: string | null) {
     await tx.execute(sql`
       update processing_attempts
       set finished_at = now(), result = ${result}, error = ${error}

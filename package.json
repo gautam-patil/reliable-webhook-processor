@@ -10,7 +10,7 @@
   ],
   "scripts": {
     "build": "npm run build -w packages/shared && npm run build -w apps/api -w apps/worker -w apps/web",
-    "test": "npm run test --workspaces --if-present",
+    "test": "npm run build -w packages/shared && npm run test --workspaces --if-present",
     "typecheck": "npm run typecheck --workspaces --if-present && tsc -p scripts/tsconfig.json",
     "demo": "tsx scripts/demo.ts"
   },

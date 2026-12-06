@@ -2,6 +2,8 @@
 
 This document captures the design before implementation: architecture, data model, the
 correctness argument, the trade-offs behind each choice, and the order in which the system is built.
+The design content is unchanged since it was written; only this note and the limitation numbering
+were touched afterwards. The README describes the system as built and lists what changed.
 
 ---
 
@@ -206,10 +208,10 @@ records a warning in `error`, so an awkward input can never wedge an event.
 2. Polling-based claiming adds up to `POLL_INTERVAL_MS` latency before a new event is picked up.
 3. `webhook_events` is a hot table; at high throughput Postgres-as-queue needs partitioning/vacuum tuning.
 4. Attempt history "crashed" is inferred by the next claimer, not observed.
-7. A worker killed on the final attempt is reclaimed once more, so an `always_fail` event can show
+5. A worker killed on the final attempt is reclaimed once more, so an `always_fail` event can show
    `MAX_ATTEMPTS + 1` attempts if a crash lands exactly there.
-5. Payload-differs-on-duplicate is logged, not stored. Could add a `rejected_duplicates` table.
-6. No auth, no rate-limiting (out of scope by brief).
+6. Payload-differs-on-duplicate is logged, not stored. Could add a `rejected_duplicates` table.
+7. No auth, no rate-limiting (out of scope by brief).
 
 ---
 

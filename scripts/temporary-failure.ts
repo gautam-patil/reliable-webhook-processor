@@ -9,7 +9,8 @@ export async function temporaryFailure() {
 
   check(event.status === 'succeeded', `succeeded after ${fmt(seconds)}s`);
   check(event.attemptCount === 3, `three attempts: ${history(event)}`);
-  check(gaps(event).every((g) => g >= 1), `backoff between attempts: ${gaps(event).map(fmt).join('s, ')}s`);
+  const g = gaps(event);
+  check(g.every((x) => x >= 1) && g[1] >= g[0] * 0.8, `backoff grew between attempts: ${g.map(fmt).join('s, ')}s`);
   check((await processedRows(eventId)) === 1, 'processed_orders has exactly one row');
 }
 
