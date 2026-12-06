@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { Attempt, EventList, fetchEvent, fetchEvents, retryEvent } from '../lib/api';
+import { SendForm } from './send-form';
 
 const REFRESH_MS = 3000;
 
@@ -48,12 +49,13 @@ export function EventsTable({ initial, status, apiUrl }: { initial: EventList; s
   const [version, setVersion] = useState(0);
   const [message, setMessage] = useState<string | null>(null);
 
+  const refresh = () =>
+    fetchEvents(apiUrl, status)
+      .then((d) => { setData(d); setVersion((v) => v + 1); })
+      .catch(() => {});
+
   useEffect(() => {
-    const tick = () =>
-      fetchEvents(apiUrl, status)
-        .then((d) => { setData(d); setVersion((v) => v + 1); })
-        .catch(() => {});
-    const timer = setInterval(tick, REFRESH_MS);
+    const timer = setInterval(refresh, REFRESH_MS);
     return () => clearInterval(timer);
   }, [apiUrl, status]);
 
@@ -70,6 +72,7 @@ export function EventsTable({ initial, status, apiUrl }: { initial: EventList; s
 
   return (
     <>
+      <SendForm apiUrl={apiUrl} onSent={refresh} />
       <p>{data.total} events{message ? ` · ${message}` : ''}</p>
       <table>
         <thead>

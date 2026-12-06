@@ -44,6 +44,20 @@ export async function fetchEvent(base: string, eventId: string): Promise<Webhook
   return res.json();
 }
 
+export async function postWebhook(
+  base: string,
+  body: { eventId: string; type: string; data: Record<string, unknown> },
+): Promise<{ status: number; eventId: string; duplicate: boolean }> {
+  const res = await fetch(`${base}/webhooks`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(json.message ?? `request failed: ${res.status}`);
+  return { status: res.status, ...json };
+}
+
 export async function retryEvent(base: string, eventId: string): Promise<void> {
   const res = await fetch(`${base}/events/${encodeURIComponent(eventId)}/retry`, { method: 'POST' });
   if (!res.ok) {
