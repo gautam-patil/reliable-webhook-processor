@@ -11,11 +11,13 @@
   "scripts": {
     "build": "npm run build -w packages/shared && npm run build -w apps/api -w apps/worker -w apps/web",
     "test": "npm run test --workspaces --if-present",
-    "typecheck": "npm run typecheck --workspaces --if-present"
+    "typecheck": "npm run typecheck --workspaces --if-present && tsc -p scripts/tsconfig.json",
+    "demo": "tsx scripts/demo.ts"
   },
   "devDependencies": {
     "@swc/core": "^1.16.30",
     "@types/node": "^26.6.11",
+    "tsx": "^4.23.15",
     "typescript": "~5.9.3",
     "unplugin-swc": "^2.0.0",
     "vitest": "^5.1.2"
